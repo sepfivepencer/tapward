@@ -1,0 +1,7 @@
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj
+xcuserdata/
+spike-*.log
+spike-*.jsonl
