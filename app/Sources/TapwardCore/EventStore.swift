@@ -4,8 +4,12 @@ import Foundation
 /// tapward's own record: append-only, one JSON object per line, one file per day, owner-only.
 ///
 /// Every line ends with `chain`: the first 16 hex of sha256(previous chain + this line), so a
-/// line changed or removed later breaks the chain from there on. The idea comes from
-/// agent360dev/computerMCP's audit log (MIT).
+/// line changed or removed later breaks the chain from there on. Lines cut from the end leave
+/// a valid chain, so a small `.anchor` file next to each day's file holds the line count and
+/// the last chain value. Both ideas come from agent360dev/computerMCP's audit log (MIT).
+///
+/// This catches damage and casual edits. It can't stop a program running as you that rewrites
+/// the record and the anchor together.
 ///
 /// Only events that exist nowhere else are written here (what the sensors saw an agent do, and
 /// unclaimed changes). Agents' own logs stay where they are, and your own typing is never written.
@@ -14,7 +18,9 @@ public final class EventStore {
     private let lock = NSLock()
     private var currentFile: String?
     private var handle: FileHandle?
+    private var anchorHandle: FileHandle?
     private var lastChain = ""
+    private var lineCount = 0
     private let encoder: JSONEncoder
 
     private static let iso: ISO8601DateFormatter = {
@@ -55,6 +61,7 @@ public final class EventStore {
 
     deinit {
         try? handle?.close()
+        try? anchorHandle?.close()
     }
 
     public static func fileName(for date: Date) -> String {
@@ -71,21 +78,67 @@ public final class EventStore {
         let line = String(body.dropLast()) + ",\"chain\":\"\(chain)\"}\n"
         try handle?.write(contentsOf: Data(line.utf8))
         lastChain = chain
+        lineCount += 1
+        // Always the same length, so it is overwritten in place. Written after the line: a crash
+        // in between leaves the anchor one line behind, which verify accepts.
+        try anchorHandle?.seek(toOffset: 0)
+        try anchorHandle?.write(contentsOf: Data(Anchor(lines: lineCount, chain: chain).text.utf8))
     }
 
     private func open(_ name: String) throws {
         try? handle?.close()
+        try? anchorHandle?.close()
         let url = directory.appendingPathComponent(name)
-        if FileManager.default.fileExists(atPath: url.path) {
-            lastChain = Self.lastChain(in: url) ?? ""
-        } else {
-            FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            lastChain = ""
+        let anchorURL = Self.anchorURL(for: url)
+        let lines = Self.lines(of: url)
+        lineCount = lines.count
+        lastChain = lines.last.flatMap { Self.split($0)?.chain } ?? ""
+        if let anchor = Anchor(contentsOf: anchorURL), !anchor.matches(lines) {
+            // The end was cut or rewritten while tapward was not running. Continue from the
+            // missing line, so the gap stays visible in the chain instead of being papered over.
+            lastChain = anchor.chain
+        }
+        for u in [url, anchorURL] where !FileManager.default.fileExists(atPath: u.path) {
+            FileManager.default.createFile(atPath: u.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
         let h = try FileHandle(forWritingTo: url)
         try h.seekToEnd()
         handle = h
+        anchorHandle = try FileHandle(forWritingTo: anchorURL)
         currentFile = name
+    }
+
+    /// How many lines a day's file should have, and the chain value of the last one.
+    struct Anchor {
+        let lines: Int
+        let chain: String
+
+        init(lines: Int, chain: String) {
+            self.lines = lines
+            self.chain = chain
+        }
+
+        init?(contentsOf url: URL) {
+            guard let parts = (try? String(contentsOf: url, encoding: .utf8))?.split(whereSeparator: \.isWhitespace),
+                  parts.count == 2, let n = Int(parts[0]), n > 0, parts[1].count == 16 else { return nil }
+            lines = n
+            chain = String(parts[1])
+        }
+
+        var text: String { String(format: "%010d ", lines) + chain + "\n" }
+
+        func matches(_ stored: [String]) -> Bool {
+            stored.count >= lines && EventStore.split(stored[lines - 1])?.chain == chain
+        }
+    }
+
+    static func anchorURL(for file: URL) -> URL {
+        file.deletingPathExtension().appendingPathExtension("anchor")
+    }
+
+    static func lines(of url: URL) -> [String] {
+        ((try? String(contentsOf: url, encoding: .utf8)) ?? "")
+            .split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
     }
 
     static func chain(previous: String, body: String) -> String {
@@ -99,33 +152,36 @@ public final class EventStore {
         return (ns.substring(to: m.range.location) + "}", ns.substring(with: m.range(at: 1)))
     }
 
-    static func lastChain(in url: URL) -> String? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        guard let last = text.split(separator: "\n", omittingEmptySubsequences: true).last else { return nil }
-        return split(String(last))?.chain
-    }
-
     public struct Verification: Equatable, Sendable {
         public let lines: Int
-        /// The first line whose chain does not match, counted from 1. Nil when the file is intact.
+        /// The first line whose chain does not match, counted from 1.
         public let firstBrokenLine: Int?
+        /// Lines cut from the end, according to the anchor.
+        public let missingLines: Int
+        /// Without an anchor, lines cut from the end can't be noticed.
+        public let hasAnchor: Bool
+
+        public var intact: Bool { firstBrokenLine == nil && missingLines == 0 && hasAnchor }
     }
 
-    /// Recomputes the chain of one day's file.
+    /// Recomputes the chain of one day's file and compares its end with the anchor.
     public static func verify(_ url: URL) -> Verification {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return Verification(lines: 0, firstBrokenLine: nil)
-        }
+        let stored = lines(of: url)
+        let anchor = Anchor(contentsOf: anchorURL(for: url))
+        var broken: Int?
         var previous = ""
-        var n = 0
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            n += 1
-            guard let (body, chain) = split(String(line)), chain == Self.chain(previous: previous, body: body) else {
-                return Verification(lines: n, firstBrokenLine: n)
+        for (i, line) in stored.enumerated() {
+            guard let (body, chain) = split(line), chain == Self.chain(previous: previous, body: body) else {
+                broken = i + 1
+                break
             }
             previous = chain
         }
-        return Verification(lines: n, firstBrokenLine: nil)
+        let missing = max(0, (anchor?.lines ?? 0) - stored.count)
+        if broken == nil, missing == 0, let anchor, !anchor.matches(stored) {
+            broken = anchor.lines  // the end was rewritten with a chain of its own
+        }
+        return Verification(lines: stored.count, firstBrokenLine: broken, missingLines: missing, hasAnchor: anchor != nil)
     }
 
     /// Events from the last `days` files, oldest first.

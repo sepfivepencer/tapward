@@ -69,7 +69,11 @@ enum Headless {
             if let dir = options.storeDirectory {
                 let file = dir.appendingPathComponent(EventStore.fileName(for: Date()))
                 let v = EventStore.verify(file)
-                print("record: \(v.lines) lines, chain " + (v.firstBrokenLine.map { "BROKEN at line \($0)" } ?? "intact"))
+                var problems: [String] = []
+                if let n = v.firstBrokenLine { problems.append("BROKEN at line \(n)") }
+                if v.missingLines > 0 { problems.append("\(v.missingLines) lines MISSING from the end") }
+                if !v.hasAnchor, v.lines > 0 { problems.append("no anchor file, so lines cut from the end can't be noticed") }
+                print("record: \(v.lines) lines, " + (problems.isEmpty ? "intact" : problems.joined(separator: "; ")))
             }
             exit(0)
         }

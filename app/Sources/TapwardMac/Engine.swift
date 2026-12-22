@@ -169,7 +169,7 @@ public final class Engine {
                 for e in events {
                     // Recent GUI actions from a log are claims the attributor can match to screen changes.
                     if e.gui, e.actor == .agent, abs(now.timeIntervalSince(e.time)) < 120 {
-                        attributor.note(Claim(at: e.time, agent: e.agent ?? source.agent, app: e.app, summary: e.summary))
+                        attributor.note(Claim(at: e.time, agent: e.agent ?? source.agent, app: e.app))
                     }
                     if e.time > status.lastLog[source.agent] ?? .distantPast {
                         status.lastLog[source.agent] = e.time

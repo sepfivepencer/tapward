@@ -41,13 +41,11 @@ public struct Claim: Sendable {
     public let at: Date
     public let agent: String
     public let app: String?
-    public let summary: String
 
-    public init(at: Date, agent: String, app: String?, summary: String) {
+    public init(at: Date, agent: String, app: String?) {
         self.at = at
         self.agent = agent
         self.app = app
-        self.summary = summary
     }
 }
 
@@ -121,8 +119,9 @@ public struct Attributor: Sendable {
                                reason: "\(Self.ago(t, h.at))前有一次真实的键鼠输入\(via)")
         }
         if let c = claim {
+            // This reason is written to disk, so it must not quote the agent's log.
             return Attribution(actor: .agent, agent: c.agent, confidence: .likely,
-                               reason: "没有看到键鼠输入，但 \(c.agent) 的日志在\(Self.ago(t, c.at, signed: true))记了一次界面操作：\(c.summary)")
+                               reason: "没有看到键鼠输入，但 \(c.agent) 的日志在\(Self.ago(t, c.at, signed: true))记了一次界面操作")
         }
         return Attribution(actor: .unclaimed, agent: nil, confidence: .unknown,
                            reason: "没有键鼠输入，也没有 agent 认领。可能是 agent 直接用辅助功能操作，也可能是 App 自己在更新")

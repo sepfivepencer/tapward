@@ -38,6 +38,10 @@ public enum ToolCalls {
         return browser && acts
     }
 
+    /// Parameters that carry text to type or send, in tools tapward has no special case for.
+    static let textKeys: Set<String> = ["text", "value", "password", "passcode", "secret", "content", "body",
+                                        "message", "characters", "chars", "input_text"]
+
     static func str(_ v: Any?) -> String? {
         switch v {
         case let s as String: return s
@@ -85,7 +89,7 @@ public enum ToolCalls {
         default:
             let firstValues = input.keys.sorted().compactMap { k -> String? in
                 guard let v = str(input[k]), !v.isEmpty else { return nil }
-                return "\(k)=\(v)"
+                return "\(k)=\(textKeys.contains(k.lowercased()) ? Redactor.fingerprint(v) : v)"
             }.prefix(2)
             let head = (server.map { "\($0) · " } ?? "") + tool
             d.summary = firstValues.isEmpty ? head : head + "：" + Redactor.safe(firstValues.joined(separator: "  "), 140)
@@ -122,7 +126,7 @@ public enum ToolCalls {
         if let url = str(input["url"]) {
             parts.append(Redactor.safe(url, 100))
         }
-        let isKey = action.lowercased().contains("key")
+        let isKey = action.lowercased().contains("key") && KeyCombo.isShortcut(str(input["text"]) ?? "")
         if let text = str(input["text"]), !text.isEmpty {
             // What an agent types can be a password: keep only a fingerprint.
             parts.append(isKey ? "按键 \(Redactor.safe(text, 40))" : "输入 \(Redactor.fingerprint(text))")

@@ -192,22 +192,32 @@ public enum FreefallParser {
         return nameFormat.date(from: String(stem.prefix(15)))
     }
 
+    /// A value that is one short code word or number ("not_in_front", 3). Sentences are left
+    /// out: a reason or a summary can quote what was typed.
+    static func code(_ v: Any?) -> String? {
+        guard let s = ToolCalls.str(v), s.count <= 40, !s.isEmpty,
+              s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".") })
+        else { return nil }
+        return s
+    }
+
     public static func parse(_ line: String, _ ctx: inout ParseContext) -> [TimelineEvent] {
-        guard let o = JSON.object(line), let type = o["type"] as? String, !skipped.contains(type) else { return [] }
+        guard let o = JSON.object(line), let type = code(o["type"]), !skipped.contains(type) else { return [] }
         let fileName = (ctx.file as NSString).lastPathComponent
         if ctx.start == nil { ctx.start = startDate(fileName: fileName) ?? Date() }
         if ctx.sessionID == nil { ctx.sessionID = (fileName as NSString).deletingPathExtension }
         let t = (o["t"] as? NSNumber)?.doubleValue ?? 0
         let time = (ctx.start ?? Date()).addingTimeInterval(t)
-        let command = (o["line"] as? String) ?? (o["raw"] as? String) ?? ""
-        let note = (o["reason"] as? String) ?? (o["status"] as? String) ?? (o["result"] as? String) ?? ""
+        // freefall logs whole command lines, typed text included: never show them as they are.
+        let command = FreefallCommand.safe((o["line"] as? String) ?? (o["raw"] as? String) ?? "")
+        let note = code(o["reason"]) ?? code(o["status"]) ?? code(o["result"]) ?? ""
         let refused = type == "rejected" || type.hasSuffix("_refused")
         var parts = [labels[type] ?? (refused ? "安全规则拦下一步" : type)]
-        if !command.isEmpty { parts.append(Redactor.safe(command, 120)) }
-        if !note.isEmpty { parts.append("（\(Redactor.safe(note, 60))）") }
+        if !command.isEmpty { parts.append(command) }
+        if !note.isEmpty { parts.append("（\(note)）") }
         var detail = ["来源文件": ctx.file, "事件": type]
-        for key in ["task_id", "mode", "instant", "turns", "commands", "summary"] {
-            if let v = ToolCalls.str(o[key]) { detail[key] = Redactor.safe(v, 80) }
+        for key in ["task_id", "mode", "instant", "turns", "commands"] {
+            if let v = code(o[key]) { detail[key] = v }
         }
         return [TimelineEvent(
             id: "ff:\(ctx.sessionID ?? fileName):\(Stable.hash(line))", time: time, layer: .log, actor: .agent,
