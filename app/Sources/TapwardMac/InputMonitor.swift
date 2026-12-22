@@ -7,6 +7,10 @@ import Foundation
 /// tap off when its callback is slow, and while it is off your keystrokes queue up and arrive
 /// in a burst later (screenpipe's code documents the same problem). It never reads which key
 /// was pressed or what was typed.
+///
+/// It listens at the annotated session location, after the window server has decided which app
+/// gets each event. The spike's experiments showed why: events posted straight to one app
+/// (CGEventPostToPid), as background agents do, appear there and nowhere earlier.
 public final class InputMonitor {
     public struct Sample: Sendable {
         public let time: Date
@@ -20,7 +24,13 @@ public final class InputMonitor {
     /// Put on tapward's own test event ("tapw").
     public static let selfTestTag: Int64 = 0x7461_7077
 
+    /// Called once per sending process, off the tap's thread and right away: a helper that
+    /// sends a few keys can be gone half a second later, and then nobody can tell whose it was.
+    public var onNewSender: ((Int32) -> Void)?
+
     private let lock = NSLock()
+    private let senderQueue = DispatchQueue(label: "tapward.senders", qos: .userInitiated)
+    private var seenSenders: Set<Int32> = []  // used on the tap's thread only
     private var buffer: [Sample] = []
     private var port: CFMachPort?
     private var thread: Thread?
@@ -37,7 +47,7 @@ public final class InputMonitor {
         let t = Thread { [self] in
             let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
             let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
-            guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap,
+            guard let port = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
                                                options: .listenOnly, eventsOfInterest: mask,
                                                callback: inputTapCallback,
                                                userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
@@ -71,6 +81,9 @@ public final class InputMonitor {
                        targetPID: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID)),
                        stateID: event.getIntegerValueField(.eventSourceStateID),
                        userData: event.getIntegerValueField(.eventSourceUserData))
+        if s.sourcePID > 0, seenSenders.insert(s.sourcePID).inserted, let onNewSender {
+            senderQueue.async { onNewSender(s.sourcePID) }
+        }
         lock.lock()
         if buffer.count < 20_000 { buffer.append(s) }
         lock.unlock()

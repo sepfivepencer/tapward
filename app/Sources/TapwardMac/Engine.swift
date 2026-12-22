@@ -58,6 +58,8 @@ public final class Engine {
     private var ticks = 0
     private var inputBuckets: [String: TimelineEvent] = [:]
     private var pendingUI: [String: (change: UIMonitor.Change, first: Date, last: Date, count: Int)] = [:]
+    /// Apps an agent has just been working in, and until when to keep watching them.
+    private var agentApps: [pid_t: Date] = [:]
     private var selfTest: (posted: Date?, seen: Date?, sender: String?) = (nil, nil, nil)
 
     public init(options: Options = Options()) {
@@ -75,6 +77,7 @@ public final class Engine {
                 status.storeError = error.localizedDescription
             }
         }
+        input.onNewSender = { [names] pid in _ = names.agent(for: pid) }
         if options.watchInput, Permissions.inputMonitoring { status.inputOn = input.start() }
         if options.watchUI, Permissions.accessibility {
             ui.start()
@@ -131,7 +134,9 @@ public final class Engine {
         let changes = ui.drain()
         var out: [TimelineEvent] = []
         if !status.paused { out += processInput(samples, now: now) }
-        if options.readLogs, ticks % 2 == 0 { out += readLogs(initial: false) }
+        if options.readLogs { out += readLogs(initial: false) }
+        agentApps = agentApps.filter { $0.value > now }
+        ui.watchInBackground(Set(agentApps.sorted { $0.value > $1.value }.prefix(4).map(\.key)))
         if !status.paused { out += processUI(changes, now: now) }
         if ticks % 6 == 0 {
             let running = ProcessScanner.runningAgents()
@@ -168,8 +173,13 @@ public final class Engine {
                 let events = source.parse(line, &ctx)
                 for e in events {
                     // Recent GUI actions from a log are claims the attributor can match to screen changes.
-                    if e.gui, e.actor == .agent, abs(now.timeIntervalSince(e.time)) < 120 {
-                        attributor.note(Claim(at: e.time, agent: e.agent ?? source.agent, app: e.app))
+                    if e.actor == .agent, abs(now.timeIntervalSince(e.time)) < 120 {
+                        if e.gui {
+                            attributor.note(Claim(id: e.id, at: e.time, agent: e.agent ?? source.agent, app: e.app,
+                                                  reportsEnd: ctx.openCalls.contains(e.id)))
+                        }
+                        // A screenshot of an app comes before the first click in it: start watching then.
+                        if let app = e.app, let pid = Self.pid(of: app) { watchForAgent(pid, now) }
                     }
                     if e.time > status.lastLog[source.agent] ?? .distantPast {
                         status.lastLog[source.agent] = e.time
@@ -177,6 +187,8 @@ public final class Engine {
                     }
                 }
                 out += events
+                for call in ctx.finishedCalls { attributor.finish(call.id, at: call.at) }
+                ctx.finishedCalls = []
             }
             contexts[url.path] = ctx
         }
@@ -185,13 +197,13 @@ public final class Engine {
     }
 
     private func processInput(_ samples: [InputMonitor.Sample], now: Date) -> [TimelineEvent] {
-        let front = ui.current
+        let front = ui.front
         for s in samples {
             let sender = names.info(s.sourcePID)
             let origin = classifyOrigin(sourcePID: s.sourcePID, sourceName: sender.name, stateID: s.stateID)
             var agent: String?
             var via: String?
-            if s.userData == InputMonitor.selfTestTag {
+            if s.userData == InputMonitor.selfTestTag, s.sourcePID == getpid() {
                 agent = "tapward 自测"
                 if selfTest.seen == nil {
                     selfTest.seen = s.time
@@ -204,12 +216,14 @@ public final class Engine {
                     agent = names.agent(for: s.sourcePID)
                 }
             }
-            attributor.note(InputSeen(at: s.time, origin: origin, pid: s.sourcePID, name: sender.name,
+            let kind = InputMonitor.kind(s.type)
+            attributor.note(InputSeen(at: s.time, kind: InputSeen.Kind(rawValue: kind) ?? .click, origin: origin,
+                                      pid: s.sourcePID, name: sender.name, targetPID: s.targetPID,
                                       agent: agent, viaTool: via))
+            if origin != .hardware, via == nil, s.targetPID > 0 { watchForAgent(s.targetPID, now) }
 
             // Merge a burst into one row: same sender, same app, same kind, same 3 seconds.
-            let target = s.targetPID > 0 ? names.info(s.targetPID).name : (front.name.isEmpty ? "?" : front.name)
-            let kind = InputMonitor.kind(s.type)
+            let target = s.targetPID > 0 ? names.info(s.targetPID).name : (front?.name ?? "?")
             let isYou = origin == .hardware || via != nil
             let who = isYou ? "你" : (agent ?? sender.name)
             let key = "\(who)|\(target)|\(kind)|\(Int(s.time.timeIntervalSince1970 / 3))"
@@ -248,7 +262,7 @@ public final class Engine {
 
     private func processUI(_ changes: [UIMonitor.Change], now: Date) -> [TimelineEvent] {
         for c in changes {
-            let key = "\(c.pid)|\(c.notification)|\(c.role)|\(c.title)"
+            let key = "\(c.app.pid)|\(c.notification)|\(c.role)|\(c.title)"
             if var p = pendingUI[key] {
                 p.last = c.time
                 p.count += 1
@@ -261,16 +275,22 @@ public final class Engine {
         // Wait a little before deciding, so the agents' log lines have time to arrive.
         for (key, p) in pendingUI where now.timeIntervalSince(p.last) > 1.2 || now.timeIntervalSince(p.first) > 4 {
             pendingUI[key] = nil
-            let a = attributor.attribute(at: p.first, app: p.change.app)
+            let c = p.change
+            let editsText = c.notification == kAXValueChangedNotification && Self.editableRoles.contains(c.role)
+                && !Self.terminals.contains(c.app.bundleID ?? "")
+            let a = attributor.attribute(ScreenChange(at: p.first, pid: c.app.pid, app: c.app.name,
+                                                      bundleID: c.app.bundleID, editsText: editsText))
             var e = TimelineEvent(
                 id: "ui:\(UUID().uuidString)", time: p.first, layer: .ui, actor: a.actor, agent: a.agent,
-                kind: "ui_change", app: p.change.app, summary: Self.uiSummary(p.change, count: p.count),
+                kind: "ui_change", app: c.app.name, summary: Self.uiSummary(c, count: p.count),
                 detail: ["通知": p.change.notification, "元素": p.change.role.isEmpty ? "?" : p.change.role],
                 confidence: a.confidence, reason: a.reason, gui: true, count: p.count)
             if p.change.notification == kAXMenuItemSelectedNotification {
                 e.risk = Risk.gui(p.change.title)
             }
-            if a.actor == .unclaimed, !attributor.agentActive(near: p.first) {
+            // Edited text nobody accounts for is never put down to the app itself: it is what an
+            // agent without a log leaves behind when it types through accessibility.
+            if a.actor == .unclaimed, !editsText, !attributor.agentActive(near: p.first) {
                 e.kind = "app_update"
                 e.reason = "附近没有任何 agent 在活动，也没有键鼠输入：多半是 App 自己在更新"
             }
@@ -281,6 +301,24 @@ public final class Engine {
     }
 
     // MARK: - Helpers
+
+    static let editableRoles: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField", "AXSecureTextField"]
+    /// Their text area is the output of running commands, so it changes by itself.
+    static let terminals: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+                                         "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm"]
+
+    /// Keeps watching an app for two minutes after an agent last touched it.
+    private func watchForAgent(_ pid: pid_t, _ now: Date) {
+        guard options.watchUI, pid != getpid() else { return }
+        agentApps[pid] = now.addingTimeInterval(120)
+    }
+
+    /// The running app a log refers to, by bundle id or name.
+    static func pid(of app: String) -> pid_t? {
+        NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier?.lowercased() == app.lowercased() || $0.localizedName?.lowercased() == app.lowercased()
+        }?.processIdentifier
+    }
 
     private func persist(_ e: TimelineEvent) {
         do {

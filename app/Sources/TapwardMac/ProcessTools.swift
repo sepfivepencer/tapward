@@ -7,6 +7,7 @@ import TapwardCore
 public final class ProcessNames {
     private let lock = NSLock()
     private var cache: [pid_t: (name: String, bundle: String?)] = [:]
+    private var agents: [pid_t: String?] = [:]
 
     public init() {}
 
@@ -47,8 +48,22 @@ public final class ProcessNames {
     }
 
     /// The known agent this process belongs to, looking at it and up to four parents
-    /// (agents often send input from a helper process).
+    /// (agents often send input from a helper process). Remembered, so the answer survives the
+    /// process.
     public func agent(for pid: pid_t) -> String? {
+        lock.lock()
+        let known = agents[pid]
+        lock.unlock()
+        if let known { return known }
+        let found = lookUpAgent(pid)
+        lock.lock()
+        if agents.count > 2_000 { agents.removeAll() }
+        agents[pid] = .some(found)
+        lock.unlock()
+        return found
+    }
+
+    private func lookUpAgent(_ pid: pid_t) -> String? {
         var current: pid_t? = pid
         for _ in 0..<5 {
             guard let p = current else { return nil }

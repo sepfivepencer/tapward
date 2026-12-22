@@ -1,16 +1,22 @@
 import AppKit
 import ApplicationServices
 
-/// Watches the front app's accessibility notifications on its own thread, switching apps as
-/// you (or an agent) switch them. Based on the Freefall prototype's AXEvents.
+/// Watches accessibility notifications on its own thread: always from the front app, and also
+/// from background apps an agent is working in (agents often act without bringing an app to
+/// the front). Based on the Freefall prototype's AXEvents.
 ///
 /// It reads only an element's role and title, never its value, and nothing at all from a
 /// password field.
 public final class UIMonitor {
+    public struct App: Equatable, Sendable {
+        public let pid: pid_t
+        public let name: String
+        public let bundleID: String?
+    }
+
     public struct Change: Sendable {
         public let time: Date
-        public let pid: pid_t
-        public let app: String
+        public let app: App
         public let notification: String
         public let role: String
         public let title: String
@@ -27,10 +33,11 @@ public final class UIMonitor {
 
     private let lock = NSLock()
     private var buffer: [Change] = []
+    private var frontApp: App?
+    private var backgroundPIDs: Set<pid_t> = []
+    private var watched: [pid_t: App] = [:]
     private var runLoop: CFRunLoop?
-    private var observer: AXObserver?
-    private var watchedPID: pid_t = 0
-    private var watchedName = ""
+    private var observers: [pid_t: AXObserver] = [:]  // used on the monitor's thread only
     private var token: NSObjectProtocol?
     public private(set) var started = false
 
@@ -55,57 +62,92 @@ public final class UIMonitor {
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
         ) { [weak self] note in
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                self?.follow(app)
+                self?.setFront(app)
             }
         }
-        if let front = NSWorkspace.shared.frontmostApplication { follow(front) }
+        if let front = NSWorkspace.shared.frontmostApplication { setFront(front) }
     }
 
-    /// The app being watched now.
-    public var current: (pid: pid_t, name: String) {
+    /// The front app (or the last one, while tapward itself is in front).
+    public var front: App? {
         lock.lock()
         defer { lock.unlock() }
-        return (watchedPID, watchedName)
+        return frontApp
     }
 
-    public func follow(_ app: NSRunningApplication) {
-        let pid = app.processIdentifier
-        guard pid != getpid(), pid != current.pid, let rl = runLoop else { return }
-        let name = app.localizedName ?? app.bundleIdentifier ?? "pid \(pid)"
-        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
-            self?.watch(pid: pid, name: name)
-        }
+    /// Background apps to watch as well as the front one.
+    public func watchInBackground(_ pids: Set<pid_t>) {
+        lock.lock()
+        let changed = pids != backgroundPIDs
+        backgroundPIDs = pids
+        lock.unlock()
+        if changed { update() }
+    }
+
+    private func setFront(_ app: NSRunningApplication) {
+        guard app.processIdentifier != getpid() else { return }
+        lock.lock()
+        frontApp = Self.describe(app)
+        lock.unlock()
+        update()
+    }
+
+    private static func describe(_ app: NSRunningApplication) -> App {
+        App(pid: app.processIdentifier,
+            name: app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)",
+            bundleID: app.bundleIdentifier)
+    }
+
+    /// Brings the observers in line with the front app and the background list.
+    private func update() {
+        guard let rl = runLoop else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in self?.sync() }
         CFRunLoopWakeUp(rl)
     }
 
-    private func watch(pid: pid_t, name: String) {
-        if let old = observer, let rl = runLoop {
-            CFRunLoopRemoveSource(rl, AXObserverGetRunLoopSource(old), .defaultMode)
-        }
-        observer = nil
+    private func sync() {
         lock.lock()
-        watchedPID = pid
-        watchedName = name
+        var wanted: [pid_t: App] = [:]
+        if let f = frontApp { wanted[f.pid] = f }
+        let background = backgroundPIDs
         lock.unlock()
-        var created: AXObserver?
-        guard AXObserverCreate(pid, uiObserverCallback, &created) == .success, let obs = created else { return }
-        let appElement = AXUIElementCreateApplication(pid)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for note in Self.notifications {
-            _ = AXObserverAddNotification(obs, appElement, note as CFString, refcon)
+        for pid in background where pid != getpid() && wanted[pid] == nil {
+            if let app = NSRunningApplication(processIdentifier: pid) { wanted[pid] = Self.describe(app) }
         }
-        CFRunLoopAddSource(runLoop, AXObserverGetRunLoopSource(obs), .defaultMode)
-        observer = obs
+        for (pid, observer) in observers where wanted[pid] == nil {
+            CFRunLoopRemoveSource(runLoop, AXObserverGetRunLoopSource(observer), .defaultMode)
+            observers[pid] = nil
+        }
+        lock.lock()
+        watched = wanted
+        lock.unlock()
+        for pid in wanted.keys where observers[pid] == nil {
+            var created: AXObserver?
+            guard AXObserverCreate(pid, uiObserverCallback, &created) == .success, let obs = created else { continue }
+            let element = AXUIElementCreateApplication(pid)
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            for note in Self.notifications {
+                _ = AXObserverAddNotification(obs, element, note as CFString, refcon)
+            }
+            CFRunLoopAddSource(runLoop, AXObserverGetRunLoopSource(obs), .defaultMode)
+            observers[pid] = obs
+        }
     }
 
     fileprivate func handle(_ element: AXUIElement, _ notification: String) {
+        let time = Date()
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success else { return }
+        lock.lock()
+        let known = watched[pid]
+        lock.unlock()
+        guard let app = known else { return }
         let role = Self.string(element, kAXRoleAttribute) ?? ""
         guard !Self.ignoredRoles.contains(role) else { return }
         let subrole = Self.string(element, kAXSubroleAttribute) ?? ""
         let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
         let title = secure ? "" : (Self.string(element, kAXTitleAttribute) ?? Self.string(element, kAXDescriptionAttribute) ?? "")
-        let (pid, name) = current
-        let change = Change(time: Date(), pid: pid, app: name, notification: notification,
+        let change = Change(time: time, app: app, notification: notification,
                             role: secure ? "AXSecureTextField" : role, title: title)
         lock.lock()
         if buffer.count < 5_000 { buffer.append(change) }

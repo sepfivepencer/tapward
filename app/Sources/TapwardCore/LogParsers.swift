@@ -9,9 +9,17 @@ public struct ParseContext: Sendable {
     public var sessionID: String?
     public var cwd: String?
     public var start: Date?
+    /// GUI calls whose result hasn't been logged yet, by row id.
+    public var openCalls: Set<String> = []
+    /// GUI calls whose result was just logged. The engine takes these and clears the list.
+    public var finishedCalls: [(id: String, at: Date)] = []
 
     public init(file: String) {
         self.file = file
+    }
+
+    mutating func finish(_ id: String, at: Date) {
+        if openCalls.remove(id) != nil { finishedCalls.append((id, at)) }
     }
 
     func projectDetail() -> [String: String] {
@@ -74,7 +82,11 @@ public enum ClaudeCodeParser {
             if let s = msg["content"] as? String {
                 text = s
             } else if let blocks = msg["content"] as? [[String: Any]] {
-                if blocks.contains(where: { $0["type"] as? String == "tool_result" }) { return [] }
+                let results = blocks.filter { $0["type"] as? String == "tool_result" }
+                if !results.isEmpty {
+                    for case let id as String in results.map({ $0["tool_use_id"] }) { ctx.finish("cc:\(id)", at: time) }
+                    return []
+                }
                 text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
                     .joined(separator: " ")
             }
@@ -91,8 +103,10 @@ public enum ClaudeCodeParser {
         for (i, b) in blocks.enumerated() where b["type"] as? String == "tool_use" {
             let name = b["name"] as? String ?? "?"
             let d = ToolCalls.describe(tool: name, input: b["input"] as? [String: Any] ?? [:])
+            let id = "cc:\(b["id"] as? String ?? "\(uuid)-\(i)")"
+            if d.gui { ctx.openCalls.insert(id) }
             out.append(TimelineEvent(
-                id: "cc:\(b["id"] as? String ?? "\(uuid)-\(i)")", time: time, layer: .log, actor: .agent,
+                id: id, time: time, layer: .log, actor: .agent,
                 agent: agentName, kind: "tool_call", app: d.app, summary: d.summary,
                 detail: detail.merging(d.detail) { _, new in new }, risk: d.risk, confidence: .certain,
                 reason: "\(agentName) 自己的会话记录写着这一步", session: ctx.sessionID, gui: d.gui))
@@ -109,7 +123,9 @@ public enum CodexParser {
                                       "session_meta", "turn_context", "\"role\":\"user\""]
 
     public static func parse(_ line: String, _ ctx: inout ParseContext) -> [TimelineEvent] {
-        guard interesting.contains(where: line.contains) else { return [] }
+        // Results can be long: look at them only while a GUI call is waiting for one.
+        guard interesting.contains(where: line.contains)
+            || (!ctx.openCalls.isEmpty && line.contains("call_output\"")) else { return [] }
         guard let o = JSON.object(line), let type = o["type"] as? String,
               let p = o["payload"] as? [String: Any] else { return [] }
         let time = Dates.parse(o["timestamp"]) ?? Date()
@@ -143,11 +159,15 @@ public enum CodexParser {
                 if let a = p["action"] as? [String: Any] { input = a }
                 if let ns = p["namespace"] as? String { detail["命名空间"] = ns }
                 let d = ToolCalls.describe(tool: name, input: input)
+                if d.gui { ctx.openCalls.insert(id) }
                 return [TimelineEvent(id: id, time: time, layer: .log, actor: .agent, agent: agentName,
                                       kind: "tool_call", app: d.app, summary: d.summary,
                                       detail: detail.merging(d.detail) { _, new in new }, risk: d.risk,
                                       confidence: .certain, reason: "Codex 自己的会话记录写着这一步",
                                       session: ctx.sessionID, gui: d.gui)]
+            case "custom_tool_call_output", "function_call_output":
+                ctx.finish(id, at: time)
+                return []
             case "message":
                 guard p["role"] as? String == "user", let content = p["content"] as? [[String: Any]] else { return [] }
                 let text = content.compactMap { $0["text"] as? String }.joined(separator: " ")

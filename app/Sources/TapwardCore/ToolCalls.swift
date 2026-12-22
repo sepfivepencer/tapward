@@ -42,6 +42,14 @@ public enum ToolCalls {
     static let textKeys: Set<String> = ["text", "value", "password", "passcode", "secret", "content", "body",
                                         "message", "characters", "chars", "input_text"]
 
+    /// Screenshots, window lists and the like: they read the screen and change nothing, so they
+    /// can't be the cause of a change.
+    static func onlyLooks(_ action: String) -> Bool {
+        let a = action.lowercased()
+        return ["screenshot", "zoom", "wait", "list_", "find", "cursor_position", "read_", "request_", "release"]
+            .contains { a.contains($0) }
+    }
+
     static func str(_ v: Any?) -> String? {
         switch v {
         case let s as String: return s
@@ -60,8 +68,8 @@ public enum ToolCalls {
                           detail: ["工具": server.map { "\($0) · \(tool)" } ?? tool])
 
         if isComputerUse(name) || isBrowserAction(name) {
-            d.gui = true
             describeGUI(&d, tool: tool, input: input, browser: !isComputerUse(name))
+            d.gui = !onlyLooks(str(input["action"]) ?? tool)
             return d
         }
         switch lower {

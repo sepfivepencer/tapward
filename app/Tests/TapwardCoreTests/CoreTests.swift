@@ -225,6 +225,21 @@ struct TypedTextTests {
 
 struct AttributionTests {
     let t = Date(timeIntervalSince1970: 1_000_000)
+    let textEdit: Int32 = 700
+
+    /// A change in TextEdit at `t`.
+    func change(text: Bool = false, app: String = "TextEdit", pid: Int32 = 700) -> ScreenChange {
+        ScreenChange(at: t, pid: pid, app: app, bundleID: "com.apple.\(app)", editsText: text)
+    }
+
+    func you(_ kind: InputSeen.Kind, _ ago: Double, in target: Int32 = 700) -> InputSeen {
+        InputSeen(at: t.addingTimeInterval(-ago), kind: kind, origin: .hardware, pid: 0, name: "(pid 0)", targetPID: target)
+    }
+
+    func program(_ kind: InputSeen.Kind, _ ago: Double, agent: String? = nil, in target: Int32 = 700) -> InputSeen {
+        InputSeen(at: t.addingTimeInterval(-ago), kind: kind, origin: .synthetic, pid: 812, name: "helper",
+                  targetPID: target, agent: agent)
+    }
 
     @Test func origins() {
         #expect(classifyOrigin(sourcePID: 0, sourceName: "(pid 0)", stateID: 1) == .hardware)
@@ -233,42 +248,115 @@ struct AttributionTests {
         #expect(classifyOrigin(sourcePID: 512, sourceName: "ChatGPT", stateID: 1) == .synthetic)
     }
 
-    @Test func syntheticInputMeansTheAgent() {
+    @Test func keysAndClicksNameTheirSender() {
         var a = Attributor()
-        a.note(InputSeen(at: t.addingTimeInterval(-0.1), origin: .synthetic, pid: 812, name: "ChatGPT", agent: "ChatGPT（含 Skydive）"))
-        let r = a.attribute(at: t, app: "Mail")
+        a.note(program(.keys, 0.1, agent: "ChatGPT（含 Skydive）"))
+        let r = a.attribute(change(text: true))
         #expect(r.actor == .agent)
         #expect(r.agent == "ChatGPT（含 Skydive）")
         #expect(r.confidence == .likely)
+
+        var b = Attributor()
+        b.note(you(.keys, 0.2))
+        #expect(b.attribute(change(text: true)).actor == .you)
+        #expect(b.attribute(change(text: true)).confidence == .likely)
     }
 
-    @Test func hardwareInputMeansYou() {
+    @Test func scrollingDoesNotEditText() {
+        // The experiment: text was inserted through accessibility while the user was scrolling,
+        // and tapward blamed the user.
         var a = Attributor()
-        a.note(InputSeen(at: t.addingTimeInterval(-0.2), origin: .hardware, pid: 0, name: "(pid 0)"))
-        #expect(a.attribute(at: t, app: "Mail").actor == .you)
+        for i in 0..<26 { a.note(you(.scroll, 0.5 - Double(i) * 0.018)) }
+        #expect(a.attribute(change(text: true)).actor == .unclaimed)
+        // Scrolling can still load or select things, but that is a guess.
+        let r = a.attribute(change())
+        #expect(r.actor == .you)
+        #expect(r.confidence == .unsure)
     }
 
-    @Test func aClaimWithoutInputMeansThatAgent() {
-        // Agents that act through accessibility leave no input events: only their log says so.
+    @Test func inputToAnotherAppDoesNotEditTextHere() {
         var a = Attributor()
-        a.note(Claim(at: t.addingTimeInterval(-1), agent: "Claude Code", app: "Finder"))
-        let r = a.attribute(at: t, app: "Finder")
+        a.note(you(.keys, 0.1, in: 900))
+        #expect(a.attribute(change(text: true)).actor == .unclaimed)
+        #expect(a.attribute(change()).confidence == .unsure)
+    }
+
+    @Test func aCallCountsUntilItsResult() {
+        // The experiment: Claude logged seven calls at once and carried out this one 7.9 s later.
+        var a = Attributor()
+        a.note(Claim(id: "c1", at: t.addingTimeInterval(-7.9), agent: "Claude Code", app: "com.apple.TextEdit", reportsEnd: true))
+        var r = a.attribute(change(text: true))  // still running
         #expect(r.actor == .agent)
         #expect(r.agent == "Claude Code")
-        #expect(a.attribute(at: t, app: "Mail").actor == .unclaimed)  // a claim about another app doesn't count
+        #expect(r.confidence == .likely)
+        a.finish("c1", at: t.addingTimeInterval(0.1))
+        #expect(a.attribute(change(text: true)).agent == "Claude Code")
+
+        var b = Attributor()
+        b.note(Claim(id: "c1", at: t.addingTimeInterval(-7.9), agent: "Claude Code", app: "com.apple.TextEdit", reportsEnd: true))
+        b.finish("c1", at: t.addingTimeInterval(-5))
+        r = b.attribute(change(text: true))      // finished long before
+        #expect(r.actor == .unclaimed)
+    }
+
+    @Test func aClaimCountsOnlyInItsApp() {
+        var a = Attributor()
+        a.note(Claim(id: "c1", at: t.addingTimeInterval(-1), agent: "Claude Code", app: "Finder", reportsEnd: true))
+        #expect(a.attribute(change(app: "Finder")).agent == "Claude Code")
+        #expect(a.attribute(change(app: "Mail")).actor == .unclaimed)
+    }
+
+    @Test func aClaimWithoutAnAppIsOnlyAGuess() {
+        var a = Attributor()
+        a.note(Claim(id: "c1", at: t.addingTimeInterval(-1), agent: "freefall", app: nil))
+        #expect(a.attribute(change()).confidence == .unsure)
+        var b = Attributor()
+        b.note(Claim(id: "c1", at: t.addingTimeInterval(-30), agent: "Claude Code", app: nil, reportsEnd: true))
+        #expect(b.attribute(change()).actor == .unclaimed)  // an open call to no app in particular
+    }
+
+    @Test func aClaimBeatsYourScrollButNotYourKeys() {
+        let claim = Claim(id: "c1", at: t.addingTimeInterval(-1), agent: "Claude Code", app: "TextEdit", reportsEnd: true)
+        var a = Attributor()
+        a.note(claim)
+        a.note(you(.scroll, 0.1))
+        #expect(a.attribute(change()).agent == "Claude Code")
+        a.note(you(.keys, 0.1))
+        #expect(a.attribute(change(text: true)).actor == .you)
+        #expect(a.attribute(change(text: true)).confidence == .unsure)
     }
 
     @Test func inputAfterTheChangeDoesNotCount() {
         var a = Attributor()
-        a.note(InputSeen(at: t.addingTimeInterval(0.3), origin: .hardware, pid: 0, name: "(pid 0)"))
-        #expect(a.attribute(at: t, app: nil).actor == .unclaimed)
+        a.note(you(.keys, -0.3))
+        #expect(a.attribute(change()).actor == .unclaimed)
     }
 
     @Test func userToolsCountAsYou() {
         var a = Attributor()
-        a.note(InputSeen(at: t.addingTimeInterval(-0.1), origin: .synthetic, pid: 90, name: "TextExpander", viaTool: "TextExpander"))
-        #expect(a.attribute(at: t, app: nil).actor == .you)
+        a.note(InputSeen(at: t.addingTimeInterval(-0.1), kind: .keys, origin: .synthetic, pid: 90, name: "TextExpander",
+                         targetPID: textEdit, viaTool: "TextExpander"))
+        #expect(a.attribute(change(text: true)).actor == .you)
         #expect(!a.agentActive(near: t))
+    }
+
+    @Test func logsReportWhenACallEnds() {
+        var ctx = ParseContext(file: "/x/s.jsonl")
+        let call = #"{"type":"assistant","uuid":"u1","timestamp":"2026-12-21T01:00:00.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__computer-use__app_type","input":{"app":"com.apple.TextEdit","text":"x"}},{"type":"tool_use","id":"t2","name":"mcp__computer-use__app_screenshot","input":{"app":"com.apple.TextEdit"}}]}}"#
+        let result = #"{"type":"user","uuid":"u2","timestamp":"2026-12-21T01:00:08.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#
+        let e = ClaudeCodeParser.parse(call, &ctx)
+        #expect(e.map(\.gui) == [true, false])  // a screenshot changes nothing
+        #expect(ctx.openCalls == ["cc:t1"])
+        _ = ClaudeCodeParser.parse(result, &ctx)
+        #expect(ctx.openCalls.isEmpty)
+        #expect(ctx.finishedCalls.first?.id == "cc:t1")
+
+        var cx = ParseContext(file: "/x/r.jsonl")
+        let out = #"{"timestamp":"2026-12-21T01:00:02.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"ok"}}"#
+        _ = CodexParser.parse(#"{"timestamp":"2026-12-21T01:00:00.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c9","name":"mcp__computer-use__app_click","arguments":"{\"app\":\"Finder\"}"}}"#, &cx)
+        #expect(cx.openCalls == ["cx:c9"])
+        _ = CodexParser.parse(out, &cx)
+        #expect(cx.finishedCalls.first?.id == "cx:c9")
     }
 }
 
