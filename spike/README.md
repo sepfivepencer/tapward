@@ -42,7 +42,7 @@ swift build -c release
 ./.build/release/tapward-spike help
 ```
 
-可选：`swift test` 跑纯逻辑部分的单元测试（参数解析、来源判断、汇总表）。只装了 Command Line Tools 时可能没有 XCTest，跳过就行。
+可选：在仓库根目录运行 `./scripts/test.sh`，跑纯逻辑部分的单元测试（参数解析、来源判断、汇总表）。用的是 Swift Testing，只装 Command Line Tools 就能跑。
 
 ## 权限
 
